@@ -1,0 +1,26 @@
+{
+  "futures": {
+    "contracts": ["SRF", "NYF", "TMF", "MTX", "TX"],
+    "required": ["SRF", "TX"],
+    "max_span_days": 31
+  },
+  "margin": {
+    "contract_map": {
+      "臺股期貨": "TX",
+      "小型臺指": "MTX",
+      "微型臺指期貨": "TMF"
+    },
+    "required": ["TX", "MTX", "TMF"]
+  },
+  "close": {
+    "min_listed_count": 900,
+    "min_otc_count": 600,
+    "change_warn_threshold": 0.105
+  },
+  "http": {
+    "min_domain_interval_sec": 1.5,
+    "timeout_sec": 30,
+    "max_retries": 2,
+    "retry_backoffs_sec": [2.0, 4.0]
+  }
+}

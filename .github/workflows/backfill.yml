@@ -1,0 +1,109 @@
+name: Backfill Market Data
+
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: "起始日期 yyyy-MM-dd"
+        required: true
+        type: string
+      end:
+        description: "結束日期 yyyy-MM-dd"
+        required: true
+        type: string
+      close:
+        description: "回補上市＋上櫃每日收盤 (close)"
+        type: boolean
+        required: false
+        default: true
+      exright:
+        description: "回補除權息 (exright)"
+        type: boolean
+        required: false
+        default: true
+      futures:
+        description: "回補期貨每日行情 (futures)"
+        type: boolean
+        required: false
+        default: true
+      force:
+        description: "強制覆寫已存在的檔案"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tw-market-data-publish
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install locked dependencies
+        run: pip install --no-deps -r requirements.txt
+
+      - name: Mount data branch via git worktree
+        run: |
+          git fetch origin data
+          git worktree add -B data _data_worktree origin/data
+
+      - name: Run backfill pipeline
+        env:
+          PYTHONPATH: src:.
+          INPUT_START: ${{ inputs.start }}
+          INPUT_END: ${{ inputs.end }}
+          INPUT_CLOSE: ${{ inputs.close }}
+          INPUT_EXRIGHT: ${{ inputs.exright }}
+          INPUT_FUTURES: ${{ inputs.futures }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          datasets=()
+          [ "$INPUT_CLOSE" = "true" ] && datasets+=(close)
+          [ "$INPUT_EXRIGHT" = "true" ] && datasets+=(exright)
+          [ "$INPUT_FUTURES" = "true" ] && datasets+=(futures)
+          if [ ${#datasets[@]} -eq 0 ]; then
+            echo "At least one dataset (close/exright/futures) must be selected."
+            exit 1
+          fi
+          joined=$(IFS=,; echo "${datasets[*]}")
+          args=(backfill --data-dir _data_worktree --start "$INPUT_START" --end "$INPUT_END" --datasets "$joined")
+          if [ "$INPUT_FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          python -u -m tw_market_data "${args[@]}"
+
+      - name: Commit and push changes to data branch
+        env:
+          INPUT_START: ${{ inputs.start }}
+          INPUT_END: ${{ inputs.end }}
+        run: |
+          cd _data_worktree
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "chore(data): backfill ${INPUT_START}..${INPUT_END}"
+          git push origin HEAD:data
+
+      - name: Clean up worktree
+        if: always()
+        run: git worktree remove --force _data_worktree || true
