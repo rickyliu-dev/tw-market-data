@@ -204,10 +204,22 @@ class TestExRightNormalization:
 
 
 class TestFuturesNormalization:
+    @staticmethod
+    def _cfg() -> FuturesConfig:
+        return FuturesConfig(
+            contracts=["SRF", "NYF", "TMF", "MTX", "TX"],
+            required_since={
+                "TX": "1998-07-21",
+                "MTX": "2001-04-09",
+                "TMF": "2024-07-29",
+                "SRF": "2024-07-29",
+            },
+            max_span_days=31,
+        )
+
     def test_cp950_csv_excludes_after_hours_spreads_and_weeklies(self):
         body = (FIXTURES / "taifex_fut_20261127.cp950.csv").read_bytes()
-        cfg = FuturesConfig(contracts=["SRF", "NYF", "TMF", "MTX", "TX"], required=["SRF", "TX"], max_span_days=31)
-        per_day = normalize_futures_csv(body, cfg)
+        per_day = normalize_futures_csv(body, self._cfg())
 
         assert list(per_day.keys()) == ["2026-11-27"]
         doc = per_day["2026-11-27"]
@@ -231,20 +243,43 @@ class TestFuturesNormalization:
             "最後最佳買價,最後最佳賣價,歷史最高價,歷史最低價,是否因訊息面暫停交易,交易時段,價差對單式委託成交量\r\n"
             "2026/11/27,TX,202612  ,39000,39100,38900,39050,-10,-0.03%,1000,-,-,39040,39060,40000,30000,,盤後,,\r\n"
         ).encode("cp950")
-        cfg = FuturesConfig(contracts=["SRF", "TX"], required=["SRF", "TX"], max_span_days=31)
-        assert normalize_futures_csv(csv_text, cfg) == {}
+        assert normalize_futures_csv(csv_text, self._cfg()) == {}
 
-    def test_html_body_returns_empty_and_missing_required_raises(self):
-        cfg = FuturesConfig(contracts=["SRF", "TX"], required=["SRF", "TX"], max_span_days=31)
+    def test_html_body_returns_empty_and_required_since_date_rules(self):
+        cfg = self._cfg()
         assert normalize_futures_csv(b"<!DOCTYPE HTML><html>No data</html>", cfg) == {}
 
-        only_tx = (
+        header = (
             "交易日期,契約,到期月份(週別),開盤價,最高價,最低價,收盤價,漲跌價,漲跌%,成交量,結算價,未沖銷契約數,"
             "最後最佳買價,最後最佳賣價,歷史最高價,歷史最低價,是否因訊息面暫停交易,交易時段,價差對單式委託成交量\r\n"
-            "2026/11/27,TX,202612  ,39000,39100,38900,39050,-10,-0.03%,1000,39050,50000,39040,39060,40000,30000,,一般,,\r\n"
+        )
+        def _row(day: str, contract: str) -> str:
+            return f"{day},{contract},202408  ,22000,22100,21900,22050,10,0.05%,1000,22050,50000,22040,22060,23000,20000,,一般,,\r\n"
+
+        # Before TMF/SRF launch (2024-07-26 < 2024-07-29): TX + MTX only -> passes (NYF not required)
+        pre_launch = (header + _row("2024/07/26", "TX") + _row("2024/07/26", "MTX")).encode("cp950")
+        res_pre = normalize_futures_csv(pre_launch, cfg)
+        assert set(res_pre["2024-07-26"].keys()) == {"date", "MTX", "TX"}
+
+        # On TMF/SRF launch day (2024-07-29): missing TMF/SRF -> raises ValidationError
+        launch_missing = (header + _row("2024/07/29", "TX") + _row("2024/07/29", "MTX")).encode("cp950")
+        with pytest.raises(ValidationError, match="SRF"):
+            normalize_futures_csv(launch_missing, cfg)
+
+        # On launch day with TX, MTX, TMF, SRF (no NYF) -> passes
+        launch_ok = (
+            header + _row("2024/07/29", "TX") + _row("2024/07/29", "MTX")
+            + _row("2024/07/29", "TMF") + _row("2024/07/29", "SRF")
+        ).encode("cp950")
+        res_launch = normalize_futures_csv(launch_ok, cfg)
+        assert set(res_launch["2024-07-29"].keys()) == {"date", "SRF", "TMF", "MTX", "TX"}
+
+        # After launch day (2026-11-27): missing SRF -> raises ValidationError
+        post_missing = (
+            header + _row("2026/11/27", "TX") + _row("2026/11/27", "MTX") + _row("2026/11/27", "TMF")
         ).encode("cp950")
         with pytest.raises(ValidationError, match="SRF"):
-            normalize_futures_csv(only_tx, cfg)
+            normalize_futures_csv(post_missing, cfg)
 
 
 class TestMarginNormalization:

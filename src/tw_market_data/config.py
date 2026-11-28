@@ -13,8 +13,12 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
 @dataclass(frozen=True)
 class FuturesConfig:
     contracts: List[str]
-    required: List[str]
+    required_since: Dict[str, str]
     max_span_days: int
+
+    def required_for(self, iso_date: str) -> List[str]:
+        """Contracts required on `iso_date` (only those with iso_date >= requiredSince)."""
+        return [contract for contract, since in self.required_since.items() if iso_date >= since]
 
 
 @dataclass(frozen=True)
@@ -52,7 +56,7 @@ def load_config(path: Path | None = None) -> PipelineConfig:
     return PipelineConfig(
         futures=FuturesConfig(
             contracts=list(raw["futures"]["contracts"]),
-            required=list(raw["futures"]["required"]),
+            required_since=dict(raw["futures"]["requiredSince"]),
             max_span_days=int(raw["futures"]["max_span_days"]),
         ),
         margin=MarginConfig(

@@ -407,7 +407,8 @@ def normalize_futures_csv(
     for iso_day in sorted(days_with_regular):
         contract_map = by_day.get(iso_day, {})
         if require_contracts:
-            missing = [c for c in futures_cfg.required if c not in contract_map]
+            required = futures_cfg.required_for(iso_day)
+            missing = [c for c in required if c not in contract_map]
             if missing:
                 raise ValidationError(f"期貨行情 ({iso_day}) 缺少必要契約：{missing}")
 

@@ -116,7 +116,7 @@ def test_taifex_csv_degradation_retries_once_then_preserves_old_margin(tmp_path)
     write_json_if_changed(store.margin_latest_path(), old_latest)
 
     cfg = PipelineConfig(
-        futures=FuturesConfig(contracts=["SRF", "TX"], required=["SRF", "TX"], max_span_days=31),
+        futures=FuturesConfig(contracts=["SRF", "TX"], required_since={"TX": "1998-07-21", "SRF": "2024-07-29"}, max_span_days=31),
         margin=MarginConfig(contract_map={"臺股期貨": "TX"}, required=["TX"]),
         close=CloseConfig(min_listed_count=1, min_otc_count=1, change_warn_threshold=0.105),
         http=HttpConfig(min_domain_interval_sec=1.5, timeout_sec=30, max_retries=2, retry_backoffs_sec=[2.0, 4.0]),

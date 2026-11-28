@@ -1,7 +1,12 @@
 {
   "futures": {
     "contracts": ["SRF", "NYF", "TMF", "MTX", "TX"],
-    "required": ["SRF", "TX"],
+    "requiredSince": {
+      "TX": "1998-07-21",
+      "MTX": "2001-04-09",
+      "TMF": "2024-07-29",
+      "SRF": "2024-07-29"
+    },
     "max_span_days": 31
   },
   "margin": {
