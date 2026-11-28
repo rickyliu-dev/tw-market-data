@@ -233,7 +233,7 @@ def classify_taifex_csv(resp: requests.Response) -> tuple[str, str, str, tuple[l
         return "被擋", "空白回應", text, None
 
     ct = (resp.headers.get("Content-Type") or "").lower()
-    if "DateTime error" in text or is_html_text(text) or "text/html" in ct:
+    if "DateTime error" in text or is_html_text(text):
         return "被擋", f"回傳 HTML 頁面（TAIFEX 休市日或被擋皆回 HTML, Content-Type={ct or 'unknown'}）", text, None
 
     rows = list(csv.reader(io.StringIO(text)))
@@ -444,16 +444,15 @@ def main() -> int:
     results.append(res6)
 
     # #7 TAIFEX OpenAPI IndexFuturesAndOptionsMargining
-    results.append(
-        probe_once(
-            client,
-            7,
-            "TAIFEX OpenAPI IndexFuturesAndOptionsMargining",
-            "GET",
-            "https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining",
-            headers=TAIFEX_JSON_HEADERS,
-        )
+    res7 = probe_once(
+        client,
+        7,
+        "TAIFEX OpenAPI IndexFuturesAndOptionsMargining",
+        "GET",
+        "https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining",
+        headers=TAIFEX_JSON_HEADERS,
     )
+    results.append(res7)
 
     # #8 TAIFEX OpenAPI SingleStockFuturesMargining
     res8 = probe_once(
@@ -535,6 +534,16 @@ def main() -> int:
             print(" ", json.dumps(row, ensure_ascii=False))
     else:
         print("Skipped (#8 did not return a JSON list).")
+
+    print()
+    print("=" * 80)
+    print("[Extra Extraction 2b] #7 IndexFuturesAndOptionsMargining rows mentioning 臺股/臺指/0050/ETF")
+    if isinstance(res7["parsed"], list):
+        for row in res7["parsed"]:
+            if isinstance(row, dict):
+                c = str(row.get("Contract", ""))
+                if any(k in c for k in ("臺股", "臺指", "0050", "台灣50", "臺灣50", "ETF")):
+                    print(" ", json.dumps(row, ensure_ascii=False))
 
     print()
     print("=" * 80)
