@@ -23,7 +23,7 @@
     "change_warn_threshold": 0.105
   },
   "http": {
-    "min_domain_interval_sec": 1.5,
+    "min_domain_interval_sec": 3.0,
     "timeout_sec": 30,
     "max_retries": 2,
     "retry_backoffs_sec": [2.0, 4.0]

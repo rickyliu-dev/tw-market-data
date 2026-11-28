@@ -167,7 +167,8 @@ class DomainThrottledClient:
             if not content or not content.strip():
                 raise UpstreamResponseError(f"空白回應: {url}")
             if _looks_like_html(content):
-                raise self._mark_blocked(domain, f"預期 JSON 卻收到 HTML ({url})")
+                preview = " ".join(content[:200].decode("utf-8", errors="replace").split())
+                raise self._mark_blocked(domain, f"預期 JSON 卻收到 HTML ({url}) preview={preview!r}")
 
             text = content.decode("utf-8", errors="replace")
             try:
