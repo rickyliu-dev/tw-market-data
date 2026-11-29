@@ -62,10 +62,10 @@ def test_domain_key_groups_exchange_subdomains():
     assert domain_key("https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining") == "taifex.com.tw"
 
 
-def test_retries_502_503_with_2s_and_4s_backoff_then_succeeds():
+def test_retries_502_503_522_with_2s_and_4s_backoff_then_succeeds():
     client, sess, clk = _make_client([
         FakeResponse(502, b"Bad Gateway"),
-        FakeResponse(503, b"Service Unavailable"),
+        FakeResponse(522, b"Connection Timed Out"),
         FakeResponse(200, b'{"stat":"OK"}'),
     ])
     res = client.fetch_json("https://www.twse.com.tw/test")

@@ -16,7 +16,7 @@ DEFAULT_HEADERS = {
     "User-Agent": "tw-market-data/1.0",
     "Accept": "application/json",
 }
-RETRYABLE_STATUSES = frozenset({502, 503, 504})
+RETRYABLE_STATUSES = frozenset({502, 503, 504, 520, 522, 524})
 BLOCKED_STATUSES = frozenset({403, 429})
 
 

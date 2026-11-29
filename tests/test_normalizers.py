@@ -239,6 +239,9 @@ class TestFuturesNormalization:
                 "TMF": "2024-07-29",
                 "SRF": "2024-07-29",
             },
+            suspended={
+                "SRF": [("2025-06-11", "2025-06-17")],
+            },
         )
 
     def test_cp950_csv_excludes_after_hours_spreads_and_weeklies(self):
@@ -323,6 +326,22 @@ class TestFuturesNormalization:
         ).encode("cp950")
         with pytest.raises(ValidationError, match="SRF"):
             normalize_futures_csv(post_missing, cfg)
+
+        # During SRF split suspension (2025-06-11..2025-06-17): missing SRF -> passes
+        for susp_day in ("2025/06/11", "2025/06/17"):
+            susp_csv = (
+                header + _row(susp_day, "TX") + _row(susp_day, "MTX") + _row(susp_day, "TMF")
+            ).encode("cp950")
+            res_susp = normalize_futures_csv(susp_csv, cfg)
+            assert set(res_susp[susp_day.replace("/", "-")].keys()) == {"date", "TMF", "MTX", "TX"}
+
+        # Day before / after SRF suspension (2025-06-10, 2025-06-18): missing SRF -> raises ValidationError
+        for active_day in ("2025/06/10", "2025/06/18"):
+            active_missing = (
+                header + _row(active_day, "TX") + _row(active_day, "MTX") + _row(active_day, "TMF")
+            ).encode("cp950")
+            with pytest.raises(ValidationError, match="SRF"):
+                normalize_futures_csv(active_missing, cfg)
 
 
 class TestMarginNormalization:

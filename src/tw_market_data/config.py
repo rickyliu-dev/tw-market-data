@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
 
@@ -14,10 +14,18 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
 class FuturesConfig:
     contracts: List[str]
     required_since: Dict[str, str]
+    suspended: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
+
+    def _is_suspended(self, contract: str, iso_date: str) -> bool:
+        return any(start <= iso_date <= end for start, end in self.suspended.get(contract, ()))
 
     def required_for(self, iso_date: str) -> List[str]:
-        """Contracts required on `iso_date` (only those with iso_date >= requiredSince)."""
-        return [contract for contract, since in self.required_since.items() if iso_date >= since]
+        """Contracts required on `iso_date` (iso_date >= requiredSince and not in suspended ranges)."""
+        return [
+            contract
+            for contract, since in self.required_since.items()
+            if iso_date >= since and not self._is_suspended(contract, iso_date)
+        ]
 
 
 @dataclass(frozen=True)
@@ -54,10 +62,16 @@ class PipelineConfig:
 def load_config(path: Path | None = None) -> PipelineConfig:
     cfg_path = path or DEFAULT_CONFIG_PATH
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_suspended = raw["futures"].get("suspended") or {}
+    suspended: Dict[str, List[Tuple[str, str]]] = {
+        str(contract): [(str(r[0]), str(r[1])) for r in ranges]
+        for contract, ranges in raw_suspended.items()
+    }
     return PipelineConfig(
         futures=FuturesConfig(
             contracts=list(raw["futures"]["contracts"]),
             required_since=dict(raw["futures"]["requiredSince"]),
+            suspended=suspended,
         ),
         margin=MarginConfig(
             contract_map=dict(raw["margin"]["contract_map"]),

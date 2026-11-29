@@ -99,6 +99,9 @@ def _futures_csv(days: List[str]) -> bytes:
 def test_load_real_config_json():
     cfg = load_config()
     assert not hasattr(cfg.futures, "max_span_days")
+    assert cfg.futures.suspended == {"SRF": [("2025-06-11", "2025-06-17")]}
+    assert "SRF" not in cfg.futures.required_for("2025-06-11")
+    assert "SRF" in cfg.futures.required_for("2025-06-18")
     assert cfg.http.min_domain_interval_sec == 3.0
     assert cfg.http.batch_pause_every == 100
     assert cfg.http.batch_pause_sec == 60.0
