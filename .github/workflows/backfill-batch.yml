@@ -1,0 +1,304 @@
+name: Backfill Batch (2024-2026 Relay)
+
+on:
+  workflow_dispatch:
+    inputs:
+      end_2026:
+        description: "2026 結束日期 yyyy-MM-dd"
+        required: false
+        default: "2026-11-27"
+        type: string
+      cooldown_minutes:
+        description: "年度間冷卻分鐘數"
+        required: false
+        default: "15"
+        type: string
+      initial_cooldown_minutes:
+        description: "啟動 2024 前的初始冷卻分鐘數"
+        required: false
+        default: "10"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tw-market-data-publish
+  cancel-in-progress: false
+
+jobs:
+  backfill_2024:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Initial cooldown before 2024
+        env:
+          INIT_COOLDOWN_MIN: ${{ inputs.initial_cooldown_minutes }}
+        run: |
+          if [ "${INIT_COOLDOWN_MIN:-0}" -gt 0 ]; then
+            echo "Cooling down ${INIT_COOLDOWN_MIN} minutes before 2024..."
+            sleep "$((INIT_COOLDOWN_MIN * 60))"
+          fi
+
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install locked dependencies
+        run: pip install --no-deps -r requirements.txt
+
+      - name: Backfill 2024 with 30m retry protection
+        env:
+          PYTHONPATH: src:.
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            echo "=== [2024] Attempt ${attempt}/3 ==="
+            git worktree remove --force _data_worktree 2>/dev/null || true
+            rm -rf _data_worktree
+            git fetch origin data
+            git worktree add -B data _data_worktree origin/data
+            git -C _data_worktree config user.name "github-actions[bot]"
+            git -C _data_worktree config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            if python -u -m tw_market_data backfill \
+              --data-dir _data_worktree \
+              --start 2024-01-01 \
+              --end 2024-12-31 \
+              --datasets close,exright,futures \
+              --commit-per-month; then
+              (
+                cd _data_worktree
+                git add -A
+                if [ -n "$(git status --porcelain)" ]; then
+                  git commit -m "chore(data): backfill 2024-01-01..2024-12-31"
+                  git push origin HEAD:data
+                fi
+              )
+              git worktree remove --force _data_worktree || true
+              exit 0
+            fi
+
+            git worktree remove --force _data_worktree || true
+            if [ "$attempt" -lt 3 ]; then
+              echo "[2024] Failed attempt ${attempt}, sleeping 30 minutes before retry..."
+              sleep 1800
+            fi
+          done
+          echo "[2024] Failed 3 consecutive attempts."
+          exit 1
+
+      - name: Clean up worktree
+        if: always()
+        run: git worktree remove --force _data_worktree || true
+
+  backfill_2025:
+    needs: backfill_2024
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Cooldown before 2025
+        env:
+          COOLDOWN_MIN: ${{ inputs.cooldown_minutes }}
+        run: |
+          echo "Cooling down ${COOLDOWN_MIN} minutes before 2025..."
+          sleep "$((COOLDOWN_MIN * 60))"
+
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install locked dependencies
+        run: pip install --no-deps -r requirements.txt
+
+      - name: Backfill 2025 with 30m retry protection
+        env:
+          PYTHONPATH: src:.
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            echo "=== [2025] Attempt ${attempt}/3 ==="
+            git worktree remove --force _data_worktree 2>/dev/null || true
+            rm -rf _data_worktree
+            git fetch origin data
+            git worktree add -B data _data_worktree origin/data
+            git -C _data_worktree config user.name "github-actions[bot]"
+            git -C _data_worktree config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            if python -u -m tw_market_data backfill \
+              --data-dir _data_worktree \
+              --start 2025-01-01 \
+              --end 2025-12-31 \
+              --datasets close,exright,futures \
+              --commit-per-month; then
+              (
+                cd _data_worktree
+                git add -A
+                if [ -n "$(git status --porcelain)" ]; then
+                  git commit -m "chore(data): backfill 2025-01-01..2025-12-31"
+                  git push origin HEAD:data
+                fi
+              )
+              git worktree remove --force _data_worktree || true
+              exit 0
+            fi
+
+            git worktree remove --force _data_worktree || true
+            if [ "$attempt" -lt 3 ]; then
+              echo "[2025] Failed attempt ${attempt}, sleeping 30 minutes before retry..."
+              sleep 1800
+            fi
+          done
+          echo "[2025] Failed 3 consecutive attempts."
+          exit 1
+
+      - name: Clean up worktree
+        if: always()
+        run: git worktree remove --force _data_worktree || true
+
+  backfill_2026:
+    needs: backfill_2025
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Cooldown before 2026
+        env:
+          COOLDOWN_MIN: ${{ inputs.cooldown_minutes }}
+        run: |
+          echo "Cooling down ${COOLDOWN_MIN} minutes before 2026..."
+          sleep "$((COOLDOWN_MIN * 60))"
+
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install locked dependencies
+        run: pip install --no-deps -r requirements.txt
+
+      - name: Backfill 2026-01..2026-10 (resumable) then 2026-11 (force rebuild)
+        env:
+          PYTHONPATH: src:.
+          END_2026: ${{ inputs.end_2026 }}
+        run: |
+          set -euo pipefail
+
+          run_segment() {
+            local seg_start="$1"
+            local seg_end="$2"
+            local seg_datasets="$3"
+            local seg_force="$4"
+            for attempt in 1 2 3; do
+              echo "=== [${seg_start}..${seg_end} force=${seg_force}] Attempt ${attempt}/3 ==="
+              git worktree remove --force _data_worktree 2>/dev/null || true
+              rm -rf _data_worktree
+              git fetch origin data
+              git worktree add -B data _data_worktree origin/data
+              git -C _data_worktree config user.name "github-actions[bot]"
+              git -C _data_worktree config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+              args=(backfill --data-dir _data_worktree --start "$seg_start" --end "$seg_end" --datasets "$seg_datasets" --commit-per-month)
+              if [ "$seg_force" = "true" ]; then
+                args+=(--force)
+              fi
+
+              if python -u -m tw_market_data "${args[@]}"; then
+                (
+                  cd _data_worktree
+                  git add -A
+                  if [ -n "$(git status --porcelain)" ]; then
+                    git commit -m "chore(data): backfill ${seg_start}..${seg_end}"
+                    git push origin HEAD:data
+                  fi
+                )
+                git worktree remove --force _data_worktree || true
+                return 0
+              fi
+
+              git worktree remove --force _data_worktree || true
+              if [ "$attempt" -lt 3 ]; then
+                echo "[${seg_start}..${seg_end}] Failed attempt ${attempt}, sleeping 30 minutes before retry..."
+                sleep 1800
+              fi
+            done
+            echo "[${seg_start}..${seg_end}] Failed 3 consecutive attempts."
+            return 1
+          }
+
+          # Jan-Oct 2026: force=false so retries skip already-committed months
+          run_segment "2026-01-01" "2026-10-31" "close,futures" "false"
+          # Nov 2026: force=true to rebuild existing 2026-11 close carry-forward prices + exright
+          run_segment "2026-11-01" "$END_2026" "close,exright,futures" "true"
+
+      - name: Clean up worktree
+        if: always()
+        run: git worktree remove --force _data_worktree || true
+
+  daily_verify:
+    needs: backfill_2026
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install locked dependencies
+        run: pip install --no-deps -r requirements.txt
+
+      - name: Run daily pipeline verification
+        env:
+          PYTHONPATH: src:.
+          END_2026: ${{ inputs.end_2026 }}
+        run: |
+          set -euo pipefail
+          git fetch origin data
+          git worktree add -B data _data_worktree origin/data
+          git -C _data_worktree config user.name "github-actions[bot]"
+          git -C _data_worktree config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          python -u -m tw_market_data daily --data-dir _data_worktree --date "$END_2026"
+
+          cd _data_worktree
+          git add -A
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "chore(data): daily market data update"
+          git push origin HEAD:data
+
+      - name: Clean up worktree
+        if: always()
+        run: git worktree remove --force _data_worktree || true
