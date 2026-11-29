@@ -14,7 +14,6 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
 class FuturesConfig:
     contracts: List[str]
     required_since: Dict[str, str]
-    max_span_days: int
 
     def required_for(self, iso_date: str) -> List[str]:
         """Contracts required on `iso_date` (only those with iso_date >= requiredSince)."""
@@ -40,6 +39,8 @@ class HttpConfig:
     timeout_sec: float
     max_retries: int
     retry_backoffs_sec: List[float]
+    batch_pause_every: int = 100
+    batch_pause_sec: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -57,7 +58,6 @@ def load_config(path: Path | None = None) -> PipelineConfig:
         futures=FuturesConfig(
             contracts=list(raw["futures"]["contracts"]),
             required_since=dict(raw["futures"]["requiredSince"]),
-            max_span_days=int(raw["futures"]["max_span_days"]),
         ),
         margin=MarginConfig(
             contract_map=dict(raw["margin"]["contract_map"]),
@@ -73,5 +73,7 @@ def load_config(path: Path | None = None) -> PipelineConfig:
             timeout_sec=float(raw["http"]["timeout_sec"]),
             max_retries=int(raw["http"]["max_retries"]),
             retry_backoffs_sec=[float(x) for x in raw["http"]["retry_backoffs_sec"]],
+            batch_pause_every=int(raw["http"].get("batch_pause_every", 100)),
+            batch_pause_sec=float(raw["http"].get("batch_pause_sec", 60.0)),
         ),
     )

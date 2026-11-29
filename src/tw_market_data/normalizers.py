@@ -23,6 +23,7 @@ from vendor.twsemcpserver.parse import float_or_none, int_or_none
 from vendor.twsemcpserver.taifex_csv import decode_and_parse_csv
 
 from .config import CloseConfig, FuturesConfig, MarginConfig
+from .http_client import UpstreamResponseError
 
 logger = logging.getLogger(__name__)
 
@@ -80,46 +81,65 @@ def normalize_close(
 ) -> Optional[Tuple[Dict[str, Any], Dict[str, Dict[str, str]], List[str]]]:
     """Normalize TWSE MI_INDEX + TPEx afterTrading/otc into schema v1 close & symbols dicts.
 
-    Returns None when TWSE indicates a non-trading day (stat != "OK").
-    Raises ValidationError / UpstreamFormatError on anomalies.
+    Returns None only when BOTH TWSE and TPEx indicate a non-trading day (no data).
+    Raises ValidationError when only one market has data or on count/date anomalies.
     """
     if not isinstance(twse_resp, dict):
         raise UpstreamFormatError(f"MI_INDEX 回應不是 JSON 物件：{type(twse_resp).__name__}")
-    if twse_resp.get("stat") != "OK":
-        return None
+    if not isinstance(tpex_resp, dict):
+        raise UpstreamFormatError(f"TPEx afterTrading/otc 回應不是 JSON 物件：{type(tpex_resp).__name__}")
 
     expected_ymd = target_date.strftime("%Y%m%d")
+
+    twse_ok = twse_resp.get("stat") == "OK"
+    twse_table = (
+        next(
+            (t for t in (twse_resp.get("tables") or []) if MI_INDEX_QUOTE_TABLE_MARK in (t.get("title") or "")),
+            None,
+        )
+        if twse_ok
+        else None
+    )
+    if twse_ok and (not twse_table or not twse_table.get("data")):
+        raise ValidationError(f"上市 MI_INDEX ({expected_ymd}) 找不到「{MI_INDEX_QUOTE_TABLE_MARK}」資料表或資料為空")
+    twse_rows = twse_table["data"] if twse_ok and twse_table else []
+    twse_has_data = bool(twse_ok and twse_rows)
+
+    tpex_stat = str(tpex_resp.get("stat") or "").strip().lower()
+    tpex_tables = tpex_resp.get("tables")
+    tpex_table = (
+        tpex_tables[0]
+        if isinstance(tpex_tables, list) and tpex_tables and isinstance(tpex_tables[0], dict)
+        else None
+    )
+    tpex_rows = (tpex_table.get("data") or []) if tpex_table is not None else []
+    tpex_has_data = bool(tpex_stat == "ok" and len(tpex_rows) > 0)
+
+    if not twse_has_data and not tpex_has_data:
+        return None
+    if twse_has_data and not tpex_has_data:
+        raise ValidationError(
+            f"交易日不一致 ({expected_ymd})：上市有收盤資料（{len(twse_rows)} 筆），但上櫃無資料（stat={tpex_stat!r}）"
+        )
+    if not twse_has_data and tpex_has_data:
+        raise ValidationError(
+            f"交易日不一致 ({expected_ymd})：上櫃有收盤資料（{len(tpex_rows)} 筆），但上市無資料（stat={twse_resp.get('stat')!r}）"
+        )
+
     twse_date = str(twse_resp.get("date") or "").strip()
     if twse_date != expected_ymd:
         raise ValidationError(f"上市 MI_INDEX 回傳日期 {twse_date!r} 與查詢日期 {expected_ymd!r} 不符")
 
-    twse_table = next(
-        (t for t in (twse_resp.get("tables") or []) if MI_INDEX_QUOTE_TABLE_MARK in (t.get("title") or "")),
-        None,
-    )
-    if not twse_table or not twse_table.get("data"):
-        raise ValidationError(f"上市 MI_INDEX ({expected_ymd}) 找不到「{MI_INDEX_QUOTE_TABLE_MARK}」資料表或資料為空")
-
     twse_col = column_index(twse_table.get("fields"), MI_INDEX_QUOTE_FIELDS, "MI_INDEX 每日收盤行情")
-    twse_rows = twse_table["data"]
     if len(twse_rows) < close_cfg.min_listed_count:
         raise ValidationError(
             f"上市收盤筆數不足：{len(twse_rows)} < {close_cfg.min_listed_count}（日期 {expected_ymd}）"
         )
 
-    if not isinstance(tpex_resp, dict):
-        raise UpstreamFormatError(f"TPEx afterTrading/otc 回應不是 JSON 物件：{type(tpex_resp).__name__}")
-    tpex_stat = str(tpex_resp.get("stat") or "").strip().lower()
-    tpex_tables = tpex_resp.get("tables")
-    if tpex_stat != "ok" or not isinstance(tpex_tables, list) or not tpex_tables:
-        raise ValidationError(f"上櫃 afterTrading/otc ({expected_ymd}) 狀態異常或無 tables：stat={tpex_stat!r}")
-
     tpex_date = str(tpex_resp.get("date") or "").strip()
     if tpex_date != expected_ymd:
         raise ValidationError(f"上櫃 afterTrading/otc 回傳日期 {tpex_date!r} 與查詢日期 {expected_ymd!r} 不符")
 
-    tpex_table = tpex_tables[0] if isinstance(tpex_tables[0], dict) else {}
-    tpex_rows = tpex_table.get("data") or []
     if len(tpex_rows) < close_cfg.min_otc_count:
         raise ValidationError(
             f"上櫃收盤筆數不足：{len(tpex_rows)} < {close_cfg.min_otc_count}（日期 {expected_ymd}）"
@@ -353,6 +373,19 @@ def normalize_exright_upcoming(
     return merge_exright(twse_items, tpex_items)
 
 
+def _is_futures_html_response(body: bytes) -> bool:
+    head = body.lstrip(b"\xef\xbb\xbf \t\r\n")
+    return head[:1] == b"<" or b"DateTime error" in body
+
+
+def _futures_html_preview(body: bytes, limit: int = 200) -> str:
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        text = body.decode("cp950", errors="replace")
+    return " ".join(text.split())[:limit]
+
+
 def normalize_futures_csv(
     body: bytes,
     futures_cfg: FuturesConfig,
@@ -361,9 +394,26 @@ def normalize_futures_csv(
 ) -> Dict[str, Dict[str, Any]]:
     """Parse CP950 TAIFEX futDataDown CSV into {iso_date: schema_v1_doc}.
 
+    Any HTML response is treated as an upstream error (never as a holiday):
+    - HTML containing 'alert', '日期區間', or '錯誤' (checked in both UTF-8 and CP950)
+      raises UpstreamResponseError.
+    - Any other HTML logs the first 200 characters and raises UpstreamResponseError.
     Days that have no '一般' session rows are treated as incomplete and excluded.
     Raises ValidationError if any completed day is missing required contracts (e.g. SRF, TX).
     """
+    if _is_futures_html_response(body):
+        text_utf8 = body.decode("utf-8", errors="replace")
+        text_cp950 = body.decode("cp950", errors="replace")
+        preview = _futures_html_preview(body, 200)
+        if any(
+            ("alert" in t.lower() or "日期區間" in t or "錯誤" in t)
+            for t in (text_utf8, text_cp950)
+        ):
+            logger.error("[futures] futDataDown 回傳錯誤 HTML（前 200 字）：%s", preview)
+            raise UpstreamResponseError(f"TAIFEX futDataDown 回傳錯誤 HTML：{preview}")
+        logger.error("[futures] futDataDown 回傳非預期 HTML（前 200 字）：%s", preview)
+        raise UpstreamResponseError(f"TAIFEX futDataDown 回傳非預期 HTML：{preview}")
+
     parsed = decode_and_parse_csv(body)
     if parsed is None:
         return {}

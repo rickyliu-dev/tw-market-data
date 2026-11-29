@@ -95,6 +95,28 @@ class DataStore:
         ]
         return sorted(set(dates))
 
+    def list_trading_days(
+        self,
+        start_year: Optional[int] = None,
+        end_year: Optional[int] = None,
+    ) -> List[str]:
+        """Return sorted unique trading-day ISO dates from /v1/trading-days/{yyyy}.json."""
+        base = self.v1 / "trading-days"
+        if not base.exists():
+            return []
+        if start_year is not None and end_year is not None:
+            paths = [self.trading_days_path(y) for y in range(start_year, end_year + 1)]
+        else:
+            paths = sorted(base.glob("*.json"))
+        dates: set[str] = set()
+        for path in paths:
+            data = read_json_if_exists(path)
+            if isinstance(data, list):
+                for d in data:
+                    if isinstance(d, str) and _ISO_DATE_RE.fullmatch(d):
+                        dates.add(d)
+        return sorted(dates)
+
     def load_previous_close_map(self, target_iso_date: str) -> Dict[str, Optional[float]]:
         """Return {code: close} from the most recent close file strictly before target_iso_date."""
         prev_dates = [d for d in self.list_close_dates() if d < target_iso_date]

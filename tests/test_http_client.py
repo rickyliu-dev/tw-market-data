@@ -116,7 +116,7 @@ def test_taifex_csv_degradation_retries_once_then_preserves_old_margin(tmp_path)
     write_json_if_changed(store.margin_latest_path(), old_latest)
 
     cfg = PipelineConfig(
-        futures=FuturesConfig(contracts=["SRF", "TX"], required_since={"TX": "1998-07-21", "SRF": "2024-07-29"}, max_span_days=31),
+        futures=FuturesConfig(contracts=["SRF", "TX"], required_since={"TX": "1998-07-21", "SRF": "2024-07-29"}),
         margin=MarginConfig(contract_map={"臺股期貨": "TX"}, required=["TX"]),
         close=CloseConfig(min_listed_count=1, min_otc_count=1, change_warn_threshold=0.105),
         http=HttpConfig(min_domain_interval_sec=1.5, timeout_sec=30, max_retries=2, retry_backoffs_sec=[2.0, 4.0]),
@@ -132,3 +132,27 @@ def test_taifex_csv_degradation_retries_once_then_preserves_old_margin(tmp_path)
     with pytest.raises(CsvDegradationError):
         client2.fetch_json("https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining", retry_once_on_csv=True)
     assert "taifex.com.tw" not in client2.blocked_domains
+
+
+def test_batch_pause_after_every_n_requests_per_domain():
+    clk = FakeClock()
+    sess = MagicMock(spec=requests.Session)
+    sess.cookies = MagicMock()
+    sess.request.side_effect = [FakeResponse(200, b'{"ok":true}') for _ in range(5)]
+
+    client = DomainThrottledClient(
+        min_domain_interval=3.0,
+        batch_pause_every=3,
+        batch_pause_sec=60.0,
+        session=sess,
+        clock=clk.clock,
+        sleeper=clk.sleep,
+    )
+    for i in range(4):
+        client.fetch_json(f"https://www.twse.com.tw/req/{i}")
+    # Separate domain does not share count or pause with twse.com.tw
+    client.fetch_json("https://www.tpex.org.tw/req/0")
+
+    # Sleeps for twse: req1(0), req2(3.0), req3(3.0), req4(60.0 after 3rd request); tpex req1(0)
+    assert clk.sleeps == [3.0, 3.0, 60.0]
+    assert client.request_counts == {"twse.com.tw": 4, "tpex.org.tw": 1}

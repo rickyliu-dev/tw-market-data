@@ -56,6 +56,7 @@ class DomainThrottledClient:
     """Single-request-at-a-time HTTP client enforcing:
 
     - >= min_domain_interval_sec between any two requests to the same base domain (failures included)
+    - Pause batch_pause_sec after every batch_pause_every requests to the same base domain
     - Retry ONLY on connection/timeout errors and HTTP 502/503/504, max 2 times with backoff [2s, 4s]
     - Stop hitting a domain for the rest of the run upon 403, 429, or unexpected HTML
     """
@@ -63,7 +64,9 @@ class DomainThrottledClient:
     def __init__(
         self,
         *,
-        min_domain_interval: float = 1.5,
+        min_domain_interval: float = 3.0,
+        batch_pause_every: int = 100,
+        batch_pause_sec: float = 60.0,
         timeout: float = 30.0,
         max_retries: int = 2,
         retry_backoffs: Sequence[float] = (2.0, 4.0),
@@ -72,6 +75,8 @@ class DomainThrottledClient:
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self.min_domain_interval = min_domain_interval
+        self.batch_pause_every = batch_pause_every
+        self.batch_pause_sec = batch_pause_sec
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_backoffs = tuple(retry_backoffs)
@@ -79,20 +84,40 @@ class DomainThrottledClient:
         self._clock = clock
         self._sleep = sleeper
         self._last_request_at: Dict[str, float] = {}
+        self.request_counts: Dict[str, int] = {}
         self.blocked_domains: set[str] = set()
 
     def _throttle(self, domain: str) -> None:
         last = self._last_request_at.get(domain)
         if last is None:
             return
-        wait = self.min_domain_interval - (self._clock() - last)
+        count = self.request_counts.get(domain, 0)
+        needs_batch_pause = (
+            self.batch_pause_every > 0
+            and count > 0
+            and (count % self.batch_pause_every == 0)
+        )
+        interval = (
+            max(self.min_domain_interval, self.batch_pause_sec)
+            if needs_batch_pause
+            else self.min_domain_interval
+        )
+        wait = interval - (self._clock() - last)
         if wait > 0:
+            if needs_batch_pause:
+                logger.info(
+                    "[throttle] %s 已完成 %d 次請求，暫停 %.1f 秒",
+                    domain,
+                    count,
+                    wait,
+                )
             self._sleep(wait)
 
     def _mark_blocked(self, domain: str, reason: str) -> DomainBlockedError:
         self.blocked_domains.add(domain)
-        logger.error("Stopping domain %s for this run: %s", domain, reason)
-        return DomainBlockedError(f"{domain} 已停止本次存取：{reason}")
+        count = self.request_counts.get(domain, 0)
+        logger.error("Stopping domain %s for this run (request #%d): %s", domain, count, reason)
+        return DomainBlockedError(f"{domain} 已停止本次存取（第 {count} 次請求）：{reason}")
 
     def _send(
         self,
@@ -134,6 +159,7 @@ class DomainThrottledClient:
                 continue
             finally:
                 self._last_request_at[domain] = self._clock()
+                self.request_counts[domain] = self.request_counts.get(domain, 0) + 1
                 self._session.cookies.clear()
 
             if resp.status_code in BLOCKED_STATUSES:
@@ -198,5 +224,6 @@ class DomainThrottledClient:
         if not content or not content.strip():
             raise UpstreamResponseError(f"空白回應: {url}")
         if stop_domain_on_html and _looks_like_html(content):
-            raise self._mark_blocked(domain, f"收到 HTML 頁面 ({url})")
+            preview = " ".join(content[:200].decode("utf-8", errors="replace").split())
+            raise self._mark_blocked(domain, f"收到 HTML 頁面 ({url}) preview={preview!r}")
         return content

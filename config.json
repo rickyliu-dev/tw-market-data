@@ -6,8 +6,7 @@
       "MTX": "2001-04-09",
       "TMF": "2024-07-29",
       "SRF": "2024-07-29"
-    },
-    "max_span_days": 31
+    }
   },
   "margin": {
     "contract_map": {
@@ -24,6 +23,8 @@
   },
   "http": {
     "min_domain_interval_sec": 3.0,
+    "batch_pause_every": 100,
+    "batch_pause_sec": 60.0,
     "timeout_sec": 30,
     "max_retries": 2,
     "retry_backoffs_sec": [2.0, 4.0]

@@ -62,6 +62,8 @@ jobs:
         run: |
           git fetch origin data
           git worktree add -B data _data_worktree origin/data
+          git -C _data_worktree config user.name "github-actions[bot]"
+          git -C _data_worktree config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Run backfill pipeline
         env:
@@ -82,7 +84,7 @@ jobs:
             exit 1
           fi
           joined=$(IFS=,; echo "${datasets[*]}")
-          args=(backfill --data-dir _data_worktree --start "$INPUT_START" --end "$INPUT_END" --datasets "$joined")
+          args=(backfill --data-dir _data_worktree --start "$INPUT_START" --end "$INPUT_END" --datasets "$joined" --commit-per-month)
           if [ "$INPUT_FORCE" = "true" ]; then
             args+=(--force)
           fi

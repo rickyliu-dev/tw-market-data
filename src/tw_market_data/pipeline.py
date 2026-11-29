@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import calendar
 import logging
 from datetime import date, timedelta
-from typing import Iterable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 from vendor.twsemcpserver.date_helper import slash_date, taipei_today
 from vendor.twsemcpserver.endpoints import (
@@ -44,12 +45,45 @@ def _iter_dates(start: date, end: date) -> Iterable[date]:
         cur += timedelta(days=1)
 
 
-def _iter_date_chunks(start: date, end: date, max_span_days: int) -> Iterable[Tuple[date, date]]:
+def iter_calendar_month_chunks(start: date, end: date) -> Iterable[Tuple[date, date]]:
+    """Split [start, end] into calendar-month chunks (1st..last day, clipped to start/end)."""
     cur = start
     while cur <= end:
-        chunk_end = min(cur + timedelta(days=max_span_days - 1), end)
+        last_day = calendar.monthrange(cur.year, cur.month)[1]
+        chunk_end = min(date(cur.year, cur.month, last_day), end)
         yield cur, chunk_end
         cur = chunk_end + timedelta(days=1)
+
+
+def validate_futures_trading_days_consistency(
+    store: DataStore,
+    start_dt: date,
+    end_dt: date,
+) -> None:
+    """Verify that futures file dates in [start_dt, end_dt] exactly equal trading-days."""
+    start_iso = start_dt.isoformat()
+    end_iso = end_dt.isoformat()
+    trading_days = {
+        d for d in store.list_trading_days(start_dt.year, end_dt.year)
+        if start_iso <= d <= end_iso
+    }
+    futures_days = {
+        d for d in store.list_futures_dates()
+        if start_iso <= d <= end_iso
+    }
+    if futures_days != trading_days:
+        missing = sorted(trading_days - futures_days)
+        extra = sorted(futures_days - trading_days)
+        details: List[str] = []
+        if missing:
+            details.append(f"futures 缺少 {len(missing)} 天：{missing}")
+        if extra:
+            details.append(f"futures 多出 {len(extra)} 天：{extra}")
+        raise ValidationError(
+            f"futures 與 trading-days 交易日不一致 ({start_iso} ~ {end_iso})："
+            f"trading-days={len(trading_days)} 天，futures={len(futures_days)} 天；"
+            + "；".join(details)
+        )
 
 
 def fetch_and_save_close(
@@ -75,10 +109,6 @@ def fetch_and_save_close(
         MI_INDEX_URL,
         params={"response": "json", "type": "ALLBUT0999", "date": ymd},
     )
-    if isinstance(twse_resp, dict) and twse_resp.get("stat") != "OK":
-        logger.info("[close] %s 非交易日（TWSE stat=%r），不產生檔案", iso, twse_resp.get("stat"))
-        return False, False
-
     tpex_resp = client.fetch_json(
         TPEX_DAILY_QUOTES_URL,
         params={"date": slash_date(ymd), "type": TPEX_STOCKS_AND_ETFS, "response": "json"},
@@ -87,7 +117,7 @@ def fetch_and_save_close(
     prev_close_map = store.load_previous_close_map(iso)
     normalized = normalize_close(target_date, twse_resp, tpex_resp, prev_close_map, cfg.close)
     if normalized is None:
-        logger.info("[close] %s 非交易日，跳過", iso)
+        logger.info("[close] %s 非交易日（上市與上櫃皆無資料），不產生檔案", iso)
         return False, False
 
     close_doc, symbols_map, _warnings = normalized
@@ -175,12 +205,27 @@ def fetch_and_save_futures_range(
     force: bool = False,
     expect_trading_day: bool = False,
 ) -> bool:
-    """Fetch TAIFEX futDataDown for [start_dt, end_dt] in <=31-day chunks and write per-day JSON."""
+    """Fetch TAIFEX futDataDown for [start_dt, end_dt] in calendar-month chunks and write per-day JSON."""
     any_changed = False
-    for chunk_start, chunk_end in _iter_date_chunks(start_dt, end_dt, cfg.futures.max_span_days):
-        if not force and chunk_start == chunk_end and store.futures_path(chunk_start.isoformat()).exists():
-            logger.info("[futures] %s 已存在，跳過", chunk_start.isoformat())
-            continue
+    for chunk_start, chunk_end in iter_calendar_month_chunks(start_dt, end_dt):
+        chunk_start_iso = chunk_start.isoformat()
+        chunk_end_iso = chunk_end.isoformat()
+        if not force:
+            if chunk_start == chunk_end and store.futures_path(chunk_start_iso).exists():
+                logger.info("[futures] %s 已存在，跳過", chunk_start_iso)
+                continue
+            expected_days = [
+                d for d in store.list_trading_days(chunk_start.year, chunk_end.year)
+                if chunk_start_iso <= d <= chunk_end_iso
+            ]
+            if expected_days and all(store.futures_path(d).exists() for d in expected_days):
+                logger.info(
+                    "[futures] %s ~ %s 已有完整 %d 天資料，跳過",
+                    chunk_start_iso,
+                    chunk_end_iso,
+                    len(expected_days),
+                )
+                continue
 
         body = client.fetch_bytes(
             TAIFEX_FUT_DATA_DOWN_URL,
@@ -193,12 +238,12 @@ def fetch_and_save_futures_range(
                 commodity_id2="",
             ),
             headers=TAIFEX_FORM_HEADERS,
-            stop_domain_on_html=expect_trading_day,
+            stop_domain_on_html=False,
         )
         per_day = normalize_futures_csv(body, cfg.futures, require_contracts=True)
         if expect_trading_day and not per_day:
             raise ValidationError(
-                f"期貨行情 ({chunk_start.isoformat()}) 尚無「一般」交易時段資料（可能尚未公布或非完整交易日）"
+                f"期貨行情 ({chunk_start_iso}) 尚無「一般」交易時段資料（可能尚未公布或非完整交易日）"
             )
 
         for iso_day, doc in sorted(per_day.items()):
@@ -327,6 +372,14 @@ def run_daily(
 
     if store.rebuild_trading_days() > 0:
         any_changed = True
+
+    if is_trading_day and not any(e.startswith(("close:", "futures:")) for e in errors):
+        try:
+            validate_futures_trading_days_consistency(store, day, day)
+        except Exception as exc:
+            logger.exception("[consistency] 失敗: %s", exc)
+            errors.append(f"consistency: {exc}")
+
     if store.update_meta(exright_synced_date=exright_synced, any_file_changed=any_changed):
         any_changed = True
 
@@ -346,8 +399,14 @@ def run_backfill(
     end_dt: date,
     datasets: Iterable[str],
     force: bool = False,
+    on_month_complete: Optional[Callable[[date, date], None]] = None,
 ) -> bool:
-    """Run backfill over [start_dt, end_dt] for selected datasets (close / exright / futures)."""
+    """Run backfill over [start_dt, end_dt] calendar month by calendar month.
+
+    After each calendar month finishes (close + futures + consistency check), updates
+    trading-days/meta and invokes `on_month_complete(m_start, m_end)` if provided so
+    each completed month can be committed & pushed independently.
+    """
     if start_dt > end_dt:
         raise ValueError(f"起始日期 {start_dt} 不可晚於結束日期 {end_dt}")
 
@@ -358,53 +417,95 @@ def run_backfill(
     errors: List[str] = []
     exright_synced: Optional[str] = None
 
-    if "close" in selected:
-        for d in _iter_dates(start_dt, end_dt):
-            if d.weekday() >= 5:
-                continue  # Weekends are never trading days in Taiwan
-            try:
-                _is_td, changed = fetch_and_save_close(client, store, cfg, d, force=force)
-                any_changed = any_changed or changed
-            except Exception as exc:
-                logger.exception("[backfill/close] %s 失敗: %s", d.isoformat(), exc)
-                errors.append(f"close({d.isoformat()}): {exc}")
-                break  # Preserve strict chronological order for carry-forward close rule
+    try:
+        if "close" in selected or "futures" in selected:
+            for m_start, m_end in iter_calendar_month_chunks(start_dt, end_dt):
+                month_changed = False
+                month_failed = False
+                logger.info("--- Backfill month: %s ~ %s ---", m_start.isoformat(), m_end.isoformat())
 
-    if "exright" in selected:
-        today = taipei_today()
-        for year in range(start_dt.year, end_dt.year + 1):
-            try:
-                if fetch_and_save_exright_year(client, store, year, today=today):
-                    any_changed = True
-            except Exception as exc:
-                logger.exception("[backfill/exright] %d 失敗: %s", year, exc)
-                errors.append(f"exright({year}): {exc}")
-        if end_dt.year == today.year:
-            try:
-                if fetch_and_save_exright_upcoming(client, store, today=today):
-                    any_changed = True
-            except Exception as exc:
-                logger.exception("[backfill/exright/upcoming] 失敗: %s", exc)
-                errors.append(f"exright(upcoming): {exc}")
-        if not any(e.startswith("exright(") for e in errors):
-            close_dates = store.list_close_dates()
-            capped = min(end_dt, today).isoformat()
-            exright_synced = close_dates[-1] if (close_dates and close_dates[-1] <= capped) else capped
+                if "close" in selected:
+                    for d in _iter_dates(m_start, m_end):
+                        if d.weekday() >= 5:
+                            continue  # Weekends are never trading days in Taiwan
+                        try:
+                            _is_td, changed = fetch_and_save_close(client, store, cfg, d, force=force)
+                            month_changed = month_changed or changed
+                        except Exception as exc:
+                            logger.exception("[backfill/close] %s 失敗: %s", d.isoformat(), exc)
+                            errors.append(f"close({d.isoformat()}): {exc}")
+                            month_failed = True
+                            break  # Preserve strict chronological order for carry-forward close rule
+                    if not month_failed and store.rebuild_trading_days() > 0:
+                        month_changed = True
 
-    if "futures" in selected:
-        try:
-            if fetch_and_save_futures_range(
-                client, store, cfg, start_dt, end_dt, force=force, expect_trading_day=False
-            ):
+                if month_failed:
+                    break
+
+                if "futures" in selected:
+                    try:
+                        if fetch_and_save_futures_range(
+                            client, store, cfg, m_start, m_end, force=force, expect_trading_day=False
+                        ):
+                            month_changed = True
+                        validate_futures_trading_days_consistency(store, m_start, m_end)
+                    except Exception as exc:
+                        logger.exception(
+                            "[backfill/futures] %s ~ %s 失敗: %s",
+                            m_start.isoformat(),
+                            m_end.isoformat(),
+                            exc,
+                        )
+                        errors.append(f"futures({m_start.isoformat()}..{m_end.isoformat()}): {exc}")
+                        month_failed = True
+                        break
+
+                if month_changed:
+                    any_changed = True
+                if store.update_meta(any_file_changed=month_changed):
+                    any_changed = True
+                if on_month_complete is not None:
+                    on_month_complete(m_start, m_end)
+
+        if not errors and "futures" in selected:
+            try:
+                validate_futures_trading_days_consistency(store, start_dt, end_dt)
+            except Exception as exc:
+                logger.exception("[backfill/consistency] %s ~ %s 失敗: %s", start_dt, end_dt, exc)
+                errors.append(f"consistency({start_dt}..{end_dt}): {exc}")
+
+        post_months_changed = False
+        if not errors and "exright" in selected:
+            today = taipei_today()
+            for year in range(start_dt.year, end_dt.year + 1):
+                try:
+                    if fetch_and_save_exright_year(client, store, year, today=today):
+                        post_months_changed = True
+                        any_changed = True
+                except Exception as exc:
+                    logger.exception("[backfill/exright] %d 失敗: %s", year, exc)
+                    errors.append(f"exright({year}): {exc}")
+            if end_dt.year == today.year:
+                try:
+                    if fetch_and_save_exright_upcoming(client, store, today=today):
+                        post_months_changed = True
+                        any_changed = True
+                except Exception as exc:
+                    logger.exception("[backfill/exright/upcoming] 失敗: %s", exc)
+                    errors.append(f"exright(upcoming): {exc}")
+            if not any(e.startswith("exright(") for e in errors):
+                close_dates = store.list_close_dates()
+                capped = min(end_dt, today).isoformat()
+                exright_synced = close_dates[-1] if (close_dates and close_dates[-1] <= capped) else capped
+
+        if not errors:
+            if store.rebuild_trading_days() > 0:
+                post_months_changed = True
                 any_changed = True
-        except Exception as exc:
-            logger.exception("[backfill/futures] 失敗: %s", exc)
-            errors.append(f"futures: {exc}")
-
-    if store.rebuild_trading_days() > 0:
-        any_changed = True
-    if store.update_meta(exright_synced_date=exright_synced, any_file_changed=any_changed):
-        any_changed = True
+            if store.update_meta(exright_synced_date=exright_synced, any_file_changed=post_months_changed):
+                any_changed = True
+    finally:
+        logger.info("[http] 本次各網域請求次數：%s", dict(sorted(client.request_counts.items())))
 
     if errors:
         raise RuntimeError("Backfill pipeline 有資料集失敗：" + "; ".join(errors))

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from tw_market_data.config import CloseConfig, FuturesConfig, MarginConfig
+from tw_market_data.http_client import UpstreamResponseError
 from tw_market_data.normalizers import (
     ValidationError,
     merge_exright,
@@ -96,11 +97,35 @@ class TestCloseNormalization:
         res = normalize_close(
             date(2026, 11, 28),
             {"stat": "很抱歉，沒有符合條件的資料!"},
-            {"stat": "ok", "tables": []},
+            {"stat": "ok", "tables": [{"data": []}]},
             {},
             _relaxed_close_cfg(),
         )
         assert res is None
+
+    def test_listed_otc_mismatch_raises_validation_error(self):
+        twse = _load_json("twse_mi_index_20261127.json")
+        tpex = _load_json("tpex_otc_20261127.json")
+
+        # Listed has data, OTC has no data (empty data list) -> error, not holiday
+        with pytest.raises(ValidationError, match="交易日不一致"):
+            normalize_close(
+                date(2026, 11, 27),
+                twse,
+                {"stat": "ok", "date": "20261127", "tables": [{"data": []}]},
+                {},
+                _relaxed_close_cfg(),
+            )
+
+        # OTC has data, Listed has no data -> error, not holiday
+        with pytest.raises(ValidationError, match="交易日不一致"):
+            normalize_close(
+                date(2026, 11, 27),
+                {"stat": "很抱歉，沒有符合條件的資料!"},
+                tpex,
+                {},
+                _relaxed_close_cfg(),
+            )
 
     def test_validation_rejects_low_counts_and_date_mismatch(self):
         twse = _load_json("twse_mi_index_20261127.json")
@@ -214,7 +239,6 @@ class TestFuturesNormalization:
                 "TMF": "2024-07-29",
                 "SRF": "2024-07-29",
             },
-            max_span_days=31,
         )
 
     def test_cp950_csv_excludes_after_hours_spreads_and_weeklies(self):
@@ -245,9 +269,28 @@ class TestFuturesNormalization:
         ).encode("cp950")
         assert normalize_futures_csv(csv_text, self._cfg()) == {}
 
-    def test_html_body_returns_empty_and_required_since_date_rules(self):
+    def test_html_error_and_unexpected_html_raise_upstream_error(self, caplog):
         cfg = self._cfg()
-        assert normalize_futures_csv(b"<!DOCTYPE HTML><html>No data</html>", cfg) == {}
+
+        # UTF-8 alert("日期區間選擇錯誤") HTML -> raises UpstreamResponseError
+        utf8_err = '<!DOCTYPE HTML><html><script>alert("日期區間選擇錯誤");</script></html>'.encode("utf-8")
+        with pytest.raises(UpstreamResponseError, match="日期區間"):
+            normalize_futures_csv(utf8_err, cfg)
+
+        # CP950 日期區間 / 錯誤 HTML -> raises UpstreamResponseError
+        cp950_err = "<html><body>查詢條件錯誤：日期區間超過上限</body></html>".encode("cp950")
+        with pytest.raises(UpstreamResponseError, match="錯誤"):
+            normalize_futures_csv(cp950_err, cfg)
+
+        # Other HTML (no alert/日期區間/錯誤) -> logs first 200 chars AND raises UpstreamResponseError (not holiday)
+        other_html = ("<!DOCTYPE HTML><html><body>" + "X" * 300 + "</body></html>").encode("utf-8")
+        with caplog.at_level("ERROR"):
+            with pytest.raises(UpstreamResponseError, match="非預期 HTML"):
+                normalize_futures_csv(other_html, cfg)
+        assert "非預期 HTML" in caplog.text
+
+    def test_required_since_date_rules(self):
+        cfg = self._cfg()
 
         header = (
             "交易日期,契約,到期月份(週別),開盤價,最高價,最低價,收盤價,漲跌價,漲跌%,成交量,結算價,未沖銷契約數,"
