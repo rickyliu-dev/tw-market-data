@@ -8,6 +8,11 @@ on:
         required: false
         default: false
         type: boolean
+      run_2025:
+        description: "是否執行 2025 年回補"
+        required: false
+        default: false
+        type: boolean
       end_2026:
         description: "2026 結束日期 yyyy-MM-dd"
         required: false
@@ -108,7 +113,7 @@ jobs:
 
   backfill_2025:
     needs: backfill_2024
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ inputs.run_2025 == true && !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
@@ -190,15 +195,25 @@ jobs:
 
   backfill_2026:
     needs: backfill_2025
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
       - name: Cooldown before 2026
         env:
           COOLDOWN_MIN: ${{ inputs.cooldown_minutes }}
+          INIT_COOLDOWN_MIN: ${{ inputs.initial_cooldown_minutes }}
+          PREV_RESULT: ${{ needs.backfill_2025.result }}
         run: |
-          echo "Cooling down ${COOLDOWN_MIN} minutes before 2026..."
-          sleep "$((COOLDOWN_MIN * 60))"
+          if [ "$PREV_RESULT" = "skipped" ]; then
+            wait_min="${INIT_COOLDOWN_MIN:-0}"
+          else
+            wait_min="${COOLDOWN_MIN:-15}"
+          fi
+          if [ "$wait_min" -gt 0 ]; then
+            echo "Cooling down ${wait_min} minutes before 2026..."
+            sleep "$((wait_min * 60))"
+          fi
 
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -275,6 +290,7 @@ jobs:
 
   daily_verify:
     needs: backfill_2026
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
