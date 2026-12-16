@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .config import load_config
 from .http_client import DomainThrottledClient
-from .pipeline import run_backfill, run_daily
+from .pipeline import DEFAULT_CATCHUP_DAYS, run_backfill, run_daily
 from .storage import DataStore
 
 logger = logging.getLogger(__name__)
@@ -52,8 +52,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_daily = sub.add_parser("daily", help="Run daily market data update")
     p_daily.add_argument("--data-dir", type=Path, required=True, help="Path to checked-out data branch worktree")
-    p_daily.add_argument("--date", default="", help="Optional ISO date yyyy-MM-dd (default: Taipei today)")
+    p_daily.add_argument("--date", default="", help="Optional ISO date yyyy-MM-dd (default: latest settled Taipei day; today after 17:00)")
     p_daily.add_argument("--force", action="store_true", help="Overwrite existing files for target date")
+    p_daily.add_argument(
+        "--catchup-days",
+        type=int,
+        default=None,
+        help=f"Re-check this many earlier days for missing close/futures (default: {DEFAULT_CATCHUP_DAYS} without --date, 0 with --date)",
+    )
 
     p_backfill = sub.add_parser("backfill", help="Backfill historical datasets")
     p_backfill.add_argument("--data-dir", type=Path, required=True, help="Path to checked-out data branch worktree")
@@ -85,7 +91,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "daily":
         target = _parse_iso_date(args.date) if args.date.strip() else None
-        run_daily(client, store, cfg, target_date=target, force=args.force)
+        catchup = args.catchup_days
+        if catchup is None:
+            catchup = 0 if target else DEFAULT_CATCHUP_DAYS
+        run_daily(client, store, cfg, target_date=target, force=args.force, catchup_days=catchup)
         return 0
 
     if args.command == "backfill":

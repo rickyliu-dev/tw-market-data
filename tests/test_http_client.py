@@ -74,6 +74,18 @@ def test_retries_502_503_522_with_2s_and_4s_backoff_then_succeeds():
     assert clk.sleeps == [2.0, 4.0]
 
 
+def test_retries_cloudflare_525_then_succeeds():
+    # TPEx intermittently answers 525 (Cloudflare SSL handshake failed); it should be retried.
+    client, sess, clk = _make_client([
+        FakeResponse(525, b"SSL handshake failed"),
+        FakeResponse(200, b'{"stat":"ok"}'),
+    ])
+    res = client.fetch_json("https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ")
+    assert res == {"stat": "ok"}
+    assert sess.request.call_count == 2
+    assert clk.sleeps == [2.0]
+
+
 def test_403_429_or_html_stops_domain_immediately():
     client, sess, _ = _make_client([FakeResponse(429, b"Too Many Requests")])
     with pytest.raises(DomainBlockedError):

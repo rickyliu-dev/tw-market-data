@@ -16,7 +16,9 @@ DEFAULT_HEADERS = {
     "User-Agent": "tw-market-data/1.0",
     "Accept": "application/json",
 }
-RETRYABLE_STATUSES = frozenset({502, 503, 504, 520, 522, 524})
+# 52x are Cloudflare edge errors (origin down / unreachable / SSL handshake failed / timeout);
+# TPEx sits behind Cloudflare and intermittently returns 521/523/525, which usually clear on retry.
+RETRYABLE_STATUSES = frozenset({502, 503, 504, 520, 521, 522, 523, 524, 525})
 BLOCKED_STATUSES = frozenset({403, 429})
 
 
@@ -57,7 +59,7 @@ class DomainThrottledClient:
 
     - >= min_domain_interval_sec between any two requests to the same base domain (failures included)
     - Pause batch_pause_sec after every batch_pause_every requests to the same base domain
-    - Retry ONLY on connection/timeout errors and HTTP 502/503/504, max 2 times with backoff [2s, 4s]
+    - Retry ONLY on connection/timeout errors and HTTP 502/503/504/520-525, max 2 times with backoff [2s, 4s]
     - Stop hitting a domain for the rest of the run upon 403, 429, or unexpected HTML
     """
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, List, Tuple
 from unittest.mock import MagicMock
@@ -23,12 +23,15 @@ from tw_market_data.config import (
 from tw_market_data.http_client import DomainThrottledClient
 from tw_market_data.normalizers import ValidationError
 from tw_market_data.pipeline import (
+    catch_up_missing_days,
     fetch_and_save_close,
     iter_calendar_month_chunks,
+    latest_settled_day,
     run_backfill,
     run_daily,
     validate_futures_trading_days_consistency,
 )
+from vendor.twsemcpserver.date_helper import TAIPEI_TZ
 from tw_market_data.storage import DataStore, write_json_if_changed
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -262,3 +265,70 @@ class TestTradingDayConsistency:
                 on_month_complete=lambda s, e: committed.append((s, e)),
             )
         assert committed == []
+
+
+TWSE_EMPTY = json.dumps({"stat": "很抱歉，沒有符合條件的資料!"}).encode("utf-8")
+TPEX_EMPTY = json.dumps({"stat": "ok", "tables": [{"data": []}]}).encode("utf-8")
+
+
+class TestLatestSettledDay:
+    def test_before_cutoff_uses_previous_day(self):
+        now = datetime(2026, 12, 10, 9, 38, tzinfo=TAIPEI_TZ)
+        assert latest_settled_day(now) == date(2026, 12, 9)
+
+    def test_after_cutoff_uses_today(self):
+        now = datetime(2026, 12, 15, 19, 30, tzinfo=TAIPEI_TZ)
+        assert latest_settled_day(now) == date(2026, 12, 15)
+
+
+class TestCatchUp:
+    def test_fills_missing_trading_day_and_skips_non_trading_day(self, tmp_path):
+        store = DataStore(tmp_path)
+        client, sess = _make_client([
+            # 2026-11-26 already complete -> no requests
+            # 2026-11-27 (Fri) missing -> close (TWSE + TPEx) + futures
+            FakeResponse(200, (FIXTURES / "twse_mi_index_20261127.json").read_bytes()),
+            FakeResponse(200, (FIXTURES / "tpex_otc_20261127.json").read_bytes()),
+            FakeResponse(200, (FIXTURES / "taifex_fut_20261127.cp950.csv").read_bytes()),
+            # 2026-11-28 (Sat) -> both markets empty, no futures request
+            FakeResponse(200, TWSE_EMPTY),
+            FakeResponse(200, TPEX_EMPTY),
+        ])
+        write_json_if_changed(store.close_path("2026-11-26"), {"date": "2026-11-26", "q": {}})
+        write_json_if_changed(store.futures_path("2026-11-26"), {"date": "2026-11-26"})
+
+        changed, errors = catch_up_missing_days(client, store, _make_cfg(), date(2026, 11, 29), 3)
+
+        assert errors == []
+        assert changed is True
+        assert store.close_path("2026-11-27").exists()
+        assert store.futures_path("2026-11-27").exists()
+        assert not store.close_path("2026-11-28").exists()
+        assert sess.request.call_count == 5
+
+    def test_error_on_one_day_is_reported_and_later_days_continue(self, tmp_path):
+        store = DataStore(tmp_path)
+        client, _ = _make_client([
+            FakeResponse(525, b"SSL handshake failed"),  # 2026-11-28 TWSE fails (no retries in test client)
+            FakeResponse(200, TWSE_EMPTY),  # 2026-11-29 TWSE
+            FakeResponse(200, TPEX_EMPTY),  # 2026-11-29 TPEx
+        ])
+
+        changed, errors = catch_up_missing_days(client, store, _make_cfg(), date(2026, 11, 30), 2)
+
+        assert len(errors) == 1 and errors[0].startswith("catch-up 2026-11-28")
+
+    def test_run_daily_catches_up_before_non_trading_target(self, tmp_path):
+        store = DataStore(tmp_path)
+        client, _ = _make_client([
+            FakeResponse(200, (FIXTURES / "twse_mi_index_20261127.json").read_bytes()),
+            FakeResponse(200, (FIXTURES / "tpex_otc_20261127.json").read_bytes()),
+            FakeResponse(200, (FIXTURES / "taifex_fut_20261127.cp950.csv").read_bytes()),
+            FakeResponse(200, TWSE_EMPTY),  # target 2026-11-28 (Sat)
+            FakeResponse(200, TPEX_EMPTY),
+        ])
+
+        run_daily(client, store, _make_cfg(), target_date=date(2026, 11, 28), catchup_days=1)
+
+        assert store.close_path("2026-11-27").exists()
+        assert "2026-11-27" in store.list_trading_days(2026, 2026)

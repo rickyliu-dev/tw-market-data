@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import calendar
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Callable, Iterable, List, Optional, Tuple
 
-from vendor.twsemcpserver.date_helper import slash_date, taipei_today
+from vendor.twsemcpserver.date_helper import slash_date, taipei_now, taipei_today
 from vendor.twsemcpserver.endpoints import (
     MI_INDEX_URL,
     TAIFEX_ALL_CONTRACTS,
@@ -43,6 +43,57 @@ def _iter_dates(start: date, end: date) -> Iterable[date]:
     while cur <= end:
         yield cur
         cur += timedelta(days=1)
+
+
+# After-close data (TWSE/TPEx close, TAIFEX futures) is reliably published by this Taipei time.
+DAILY_PUBLISH_CUTOFF = time(17, 0)
+# How many calendar days before the target a scheduled daily run re-checks for missing data.
+DEFAULT_CATCHUP_DAYS = 10
+
+
+def latest_settled_day(now: Optional[datetime] = None) -> date:
+    """Newest Taipei date whose after-close data should already be published.
+
+    GitHub scheduled runs can start hours late or early. Before the cutoff, "today" has no
+    close data yet and would be mistaken for a non-trading day, so use yesterday instead.
+    """
+    now = now or taipei_now()
+    today = now.date()
+    return today if now.time() >= DAILY_PUBLISH_CUTOFF else today - timedelta(days=1)
+
+
+def catch_up_missing_days(
+    client: DomainThrottledClient,
+    store: DataStore,
+    cfg: PipelineConfig,
+    end_day: date,
+    lookback_days: int,
+) -> Tuple[bool, List[str]]:
+    """Fill close + futures for days in [end_day - lookback_days, end_day) that have no files yet.
+
+    Returns (any_changed, errors). Days that the exchanges report as non-trading are skipped.
+    """
+    any_changed = False
+    errors: List[str] = []
+    if lookback_days <= 0:
+        return any_changed, errors
+    start = end_day - timedelta(days=lookback_days)
+    for day in _iter_dates(start, end_day - timedelta(days=1)):
+        iso = day.isoformat()
+        if store.close_path(iso).exists() and store.futures_path(iso).exists():
+            continue
+        try:
+            is_trading_day, changed = fetch_and_save_close(client, store, cfg, day)
+            any_changed = any_changed or changed
+            if not is_trading_day:
+                continue
+            logger.info("[catch-up] %s 補抓缺漏的資料", iso)
+            if fetch_and_save_futures_range(client, store, cfg, day, day, expect_trading_day=True):
+                any_changed = True
+        except Exception as exc:
+            logger.exception("[catch-up] %s 失敗: %s", iso, exc)
+            errors.append(f"catch-up {iso}: {exc}")
+    return any_changed, errors
 
 
 def iter_calendar_month_chunks(start: date, end: date) -> Iterable[Tuple[date, date]]:
@@ -302,19 +353,27 @@ def run_daily(
     *,
     target_date: Optional[date] = None,
     force: bool = False,
+    catchup_days: int = 0,
 ) -> bool:
     """Run daily update for close, futures, margin, exright (+ upcoming).
 
+    Without target_date, the target is the latest settled day (see latest_settled_day).
+    With catchup_days > 0, missing close/futures for earlier days in that window are filled first.
     Already-complete datasets are skipped (unless force=True). Any dataset error fails the run
     after attempting independent datasets so GitHub Actions notifies on failure.
     """
-    day = target_date or taipei_today()
+    day = target_date or latest_settled_day()
     iso = day.isoformat()
-    logger.info("=== Daily pipeline start: target=%s, force=%s ===", iso, force)
+    logger.info("=== Daily pipeline start: target=%s, force=%s, catchup_days=%d ===", iso, force, catchup_days)
 
     any_changed = store.ensure_nojekyll()
     errors: List[str] = []
     is_trading_day = True
+
+    # 0. Catch up days missed by earlier runs (e.g. a run that started before close data was out)
+    catchup_changed, catchup_errors = catch_up_missing_days(client, store, cfg, day, catchup_days)
+    any_changed = any_changed or catchup_changed
+    errors.extend(catchup_errors)
 
     # 1. Close (listed + OTC)
     try:
@@ -324,8 +383,14 @@ def run_daily(
         logger.exception("[close] 失敗: %s", exc)
         errors.append(f"close: {exc}")
 
-    # If TWSE explicitly confirmed this is a non-trading day, stop cleanly without error.
-    if not is_trading_day and not errors:
+    # If TWSE explicitly confirmed this is a non-trading day, stop without fetching the rest.
+    if not is_trading_day and not any(e.startswith("close:") for e in errors):
+        if store.rebuild_trading_days() > 0:
+            any_changed = True
+        if store.update_meta(exright_synced_date=None, any_file_changed=any_changed):
+            any_changed = True
+        if errors:
+            raise RuntimeError("Daily pipeline 有資料集失敗：" + "; ".join(errors))
         logger.info("=== %s 為非交易日，跳過 futures / margin / exright，正常結束 ===", iso)
         return any_changed
 

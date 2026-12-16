@@ -11,6 +11,8 @@
 ## 更新時間（GitHub Actions）
 
 - **每日排程（`.github/workflows/daily.yml`）**：台灣時間週一至週五 **19:30**（UTC `11:30`）與 **21:30**（UTC `13:30`，補漏用；已完成的資料集會自動跳過不重抓）。
+  - GitHub 排程常延遲或提早觸發，所以未指定日期時，目標日是「已收盤公布的最新一天」：台灣時間 17:00 前用前一天，17:00 後用當天；並會回頭檢查前 10 天，補抓缺少的收盤與期貨資料。
+  - 上櫃網站偶發的 Cloudflare 521/523/525 錯誤會自動重試。
 - **歷史回補（`.github/workflows/backfill.yml`）**：手動觸發（`workflow_dispatch`），支援指定 `start`、`end`（`yyyy-MM-dd`）及複選 `close` / `exright` / `futures`。依日曆月分段回補，每完成一個日曆月（含交易日一致性檢查）即 commit 並 push 至 `data` 分支；中斷重跑會自動跳過既有檔案（`force=true` 除外）。
 - 兩支 workflow 共用同一個 `concurrency` group，避免同時寫入 `data` 分支；所有寫檔皆為冪等，內容相同不產生空 commit。
 
